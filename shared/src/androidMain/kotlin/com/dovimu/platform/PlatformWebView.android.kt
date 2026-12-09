@@ -6,20 +6,19 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
 import android.view.ViewGroup
-import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.TextView
 import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.graphics.toColorInt
+import com.dovimu.data.canonicalizeMediaUrl
+import com.dovimu.data.isBrowsableUrl
 import com.dovimu.shared.R
 import org.json.JSONTokener
 
@@ -38,97 +37,29 @@ actual fun PlatformWebView(
     canGoBack: Boolean,
     extractId: Long,
     onExtractedUrl: (String) -> Unit,
+    active: Boolean,
     modifier: Modifier,
 ) {
-    val lastLoadId = remember { longArrayOf(-1L) }
-    val lastExtractId = remember { longArrayOf(-1L) }
-    val webViewRef = remember { arrayOfNulls<WebView>(1) }
-    val mainHandler = remember { Handler(Looper.getMainLooper()) }
-    val urlCallback = remember { arrayOf(onUrlChange) }
-    val extractCallback = remember { arrayOf(onExtractedUrl) }
-    urlCallback[0] = onUrlChange
-    extractCallback[0] = onExtractedUrl
+    val mainHandler = Handler(Looper.getMainLooper())
+    BrowserCallbacks.onUrlChange = { raw ->
+        val url = canonicalizeMediaUrl(raw)
+        if (isBrowsableUrl(url) || isBrowsableUrl(raw)) {
+            onUrlChange(if (isBrowsableUrl(url)) url else raw)
+        }
+    }
+    BrowserCallbacks.onTitleChange = onTitleChange
+    BrowserCallbacks.onProgress = onProgress
+    BrowserCallbacks.onCanGoBack = onCanGoBack
+    BrowserCallbacks.onCanGoForward = onCanGoForward
+    BrowserCallbacks.onExtractedUrl = onExtractedUrl
+    BrowserCallbacks.onNavigationHandled = onNavigationHandled
 
     AndroidView(
         modifier = modifier,
         factory = { context ->
             try {
-                WebView(context).apply {
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                    )
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.javaScriptCanOpenWindowsAutomatically = true
-                    settings.mediaPlaybackRequiresUserGesture = false
-                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                    settings.loadWithOverviewMode = true
-                    settings.useWideViewPort = true
-                    settings.builtInZoomControls = true
-                    settings.displayZoomControls = false
-                    settings.cacheMode = WebSettings.LOAD_DEFAULT
-                    val ua = settings.userAgentString.orEmpty()
-                    if (ua.isNotBlank()) {
-                        settings.userAgentString = ua.replace("; wv", "").replace("Version/4.0 ", "")
-                    }
-                    runCatching {
-                        CookieManager.getInstance().setAcceptCookie(true)
-                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-                    }.onFailure(CrashReporter::recordNonFatal)
-                    addJavascriptInterface(
-                        DovimuJsBridge(mainHandler) { url ->
-                            runCatching { urlCallback[0](url) }.onFailure(CrashReporter::recordNonFatal)
-                        },
-                        "Dovimu",
-                    )
-                    webViewClient = object : WebViewClient() {
-                        override fun shouldOverrideUrlLoading(
-                            view: WebView,
-                            request: WebResourceRequest,
-                        ): Boolean {
-                            val scheme = request.url?.scheme?.lowercase()
-                            return !(scheme == "http" || scheme == "https")
-                        }
-
-                        override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
-                            runCatching {
-                                url?.let(onUrlChange)
-                                onCanGoBack(view.canGoBack())
-                                onCanGoForward(view.canGoForward())
-                            }.onFailure(CrashReporter::recordNonFatal)
-                        }
-
-                        override fun onPageFinished(view: WebView, url: String?) {
-                            runCatching {
-                                url?.let(onUrlChange)
-                                view.title?.let(onTitleChange)
-                                onCanGoBack(view.canGoBack())
-                                onCanGoForward(view.canGoForward())
-                                view.evaluateJavascript(PLAYER_HOOK_JS, null)
-                            }.onFailure(CrashReporter::recordNonFatal)
-                        }
-
-                        override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
-                            runCatching {
-                                url?.let(onUrlChange)
-                                onCanGoBack(view.canGoBack())
-                                onCanGoForward(view.canGoForward())
-                                view.evaluateJavascript(PLAYER_HOOK_JS, null)
-                            }.onFailure(CrashReporter::recordNonFatal)
-                        }
-                    }
-                    webChromeClient = object : WebChromeClient() {
-                        override fun onProgressChanged(view: WebView, newProgress: Int) {
-                            runCatching { onProgress(newProgress) }
-                        }
-
-                        override fun onReceivedTitle(view: WebView, title: String?) {
-                            runCatching { title?.let(onTitleChange) }
-                        }
-                    }
-                    webViewRef[0] = this
-                    CrashReporter.install(context)
+                PersistentWebView.obtain(context).also { web ->
+                    bindIfNeeded(web, mainHandler)
                 }
             } catch (error: Throwable) {
                 CrashReporter.recordNonFatal(error)
@@ -145,34 +76,134 @@ actual fun PlatformWebView(
             }
         },
         update = { view ->
-            val web = view as? WebView ?: return@AndroidView
-            webViewRef[0] = web
-            runCatching {
-                if (lastLoadId[0] != loadId && loadUrl.isNotBlank()) {
-                    lastLoadId[0] = loadId
-                    web.loadUrl(loadUrl)
+            if (view !is WebView) return@AndroidView
+            PersistentWebView.run {
+                if (PersistentWebView.lastLoadId != loadId && loadUrl.isNotBlank()) {
+                    PersistentWebView.lastLoadId = loadId
+                    loadUrl(loadUrl)
                 }
                 when (navigation) {
-                    WebNavAction.Back -> if (web.canGoBack()) web.goBack()
-                    WebNavAction.Forward -> if (web.canGoForward()) web.goForward()
-                    WebNavAction.Reload -> web.reload()
+                    WebNavAction.Back -> if (canGoBack()) goBack()
+                    WebNavAction.Forward -> if (canGoForward()) goForward()
+                    WebNavAction.Reload -> reload()
                     null -> Unit
                 }
-                if (navigation != null) onNavigationHandled()
-                if (extractId > 0 && lastExtractId[0] != extractId) {
-                    lastExtractId[0] = extractId
-                    web.evaluateJavascript(EXTRACT_VIDEO_JS) { raw ->
+                if (navigation != null) {
+                    runCatching { BrowserCallbacks.onNavigationHandled() }
+                        .onFailure(CrashReporter::recordNonFatal)
+                }
+                if (extractId > 0 && PersistentWebView.lastExtractId != extractId) {
+                    PersistentWebView.lastExtractId = extractId
+                    val fallback = url.orEmpty()
+                    evaluateJavascript(EXTRACT_VIDEO_JS) { raw ->
                         runCatching {
-                            extractCallback[0](parseJsString(raw) ?: web.url.orEmpty())
-                        }.onFailure(CrashReporter::recordNonFatal)
+                            val extracted = parseJsString(raw) ?: fallback
+                            BrowserCallbacks.onExtractedUrl(
+                                canonicalizeMediaUrl(extracted).ifBlank { extracted }.ifBlank { fallback },
+                            )
+                        }.onFailure { error ->
+                            CrashReporter.recordNonFatal(error)
+                            runCatching { BrowserCallbacks.onExtractedUrl(fallback) }
+                        }
                     }
                 }
-            }.onFailure(CrashReporter::recordNonFatal)
+                if (PersistentWebView.lastActive != active) {
+                    PersistentWebView.lastActive = active
+                    if (active) {
+                        onResume()
+                        url?.takeIf { isBrowsableUrl(it) }?.let {
+                            runCatching { BrowserCallbacks.onUrlChange(it) }
+                        }
+                        runCatching { BrowserCallbacks.onCanGoBack(canGoBack()) }
+                        runCatching { BrowserCallbacks.onCanGoForward(canGoForward()) }
+                        evaluateJavascript(PLAYER_HOOK_JS, null)
+                    } else {
+                        onPause()
+                    }
+                }
+            }
+        },
+        onRelease = {
+            // Keep the WebView instance so Descargas/Buscar do not wipe navigation.
         },
     )
 
-    BackHandler(enabled = canGoBack) {
-        webViewRef[0]?.goBack()
+    BackHandler(enabled = active && canGoBack) {
+        PersistentWebView.run { if (canGoBack()) goBack() }
+    }
+}
+
+private object BrowserCallbacks {
+    var onUrlChange: (String) -> Unit = {}
+    var onTitleChange: (String) -> Unit = {}
+    var onProgress: (Int) -> Unit = {}
+    var onCanGoBack: (Boolean) -> Unit = {}
+    var onCanGoForward: (Boolean) -> Unit = {}
+    var onExtractedUrl: (String) -> Unit = {}
+    var onNavigationHandled: () -> Unit = {}
+}
+
+private fun bindIfNeeded(web: WebView, mainHandler: Handler) {
+    if (PersistentWebView.clientsBound) return
+    PersistentWebView.clientsBound = true
+    runCatching { bindClients(web, mainHandler) }
+        .onFailure { error ->
+            PersistentWebView.clientsBound = false
+            CrashReporter.recordNonFatal(error)
+        }
+}
+
+private fun bindClients(web: WebView, mainHandler: Handler) {
+    web.addJavascriptInterface(
+        DovimuJsBridge(mainHandler) { url ->
+            runCatching { BrowserCallbacks.onUrlChange(url) }.onFailure(CrashReporter::recordNonFatal)
+        },
+        "Dovimu",
+    )
+    web.webViewClient = object : WebViewClient() {
+        override fun shouldOverrideUrlLoading(
+            view: WebView,
+            request: WebResourceRequest,
+        ): Boolean {
+            val scheme = request.url?.scheme?.lowercase()
+            return !(scheme == "http" || scheme == "https")
+        }
+
+        override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+            runCatching {
+                url?.let(BrowserCallbacks.onUrlChange)
+                BrowserCallbacks.onCanGoBack(view.canGoBack())
+                BrowserCallbacks.onCanGoForward(view.canGoForward())
+            }.onFailure(CrashReporter::recordNonFatal)
+        }
+
+        override fun onPageFinished(view: WebView, url: String?) {
+            runCatching {
+                url?.let(BrowserCallbacks.onUrlChange)
+                view.title?.let(BrowserCallbacks.onTitleChange)
+                BrowserCallbacks.onCanGoBack(view.canGoBack())
+                BrowserCallbacks.onCanGoForward(view.canGoForward())
+                view.evaluateJavascript(PLAYER_HOOK_JS, null)
+            }.onFailure(CrashReporter::recordNonFatal)
+        }
+
+        override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+            runCatching {
+                url?.let(BrowserCallbacks.onUrlChange)
+                BrowserCallbacks.onCanGoBack(view.canGoBack())
+                BrowserCallbacks.onCanGoForward(view.canGoForward())
+                view.evaluateJavascript(PLAYER_HOOK_JS, null)
+            }.onFailure(CrashReporter::recordNonFatal)
+        }
+    }
+    web.webChromeClient = object : WebChromeClient() {
+        override fun onProgressChanged(view: WebView, newProgress: Int) {
+            runCatching { BrowserCallbacks.onProgress(newProgress) }
+        }
+
+        override fun onReceivedTitle(view: WebView, title: String?) {
+            runCatching { title?.let(BrowserCallbacks.onTitleChange) }
+        }
     }
 }
 
@@ -182,8 +213,10 @@ private class DovimuJsBridge(
 ) {
     @JavascriptInterface
     fun videoUrl(url: String) {
-        if (url.isBlank()) return
-        handler.post { onVideo(url) }
+        if (url.isBlank() || url.length > 2000) return
+        handler.post {
+            runCatching { onVideo(url) }.onFailure(CrashReporter::recordNonFatal)
+        }
     }
 }
 
@@ -195,42 +228,34 @@ private fun parseJsString(raw: String?): String? {
 
 private const val EXTRACT_VIDEO_JS = """
 (function(){
+  function isYoutubeHost() {
+    var host = (location.hostname || '').toLowerCase();
+    return /(^|\.)youtube\.com$|(^|\.)youtube-nocookie\.com$|(^|\.)youtu\.be$/.test(host);
+  }
   function youtubeId() {
+    if (!isYoutubeHost()) return null;
     try {
       var v = new URLSearchParams(location.search).get('v');
-      if (v && v.length >= 11) return v;
+      if (v && v.length >= 11) return v.substring(0, 11);
     } catch (e) {}
     var path = location.pathname || '';
     var m = path.match(/\/(shorts|embed|live|v)\/([a-zA-Z0-9_-]{6,})/);
     if (m) return m[2];
     try {
-      if (window.ytInitialPlayerResponse && ytInitialPlayerResponse.videoDetails && ytInitialPlayerResponse.videoDetails.videoId)
-        return ytInitialPlayerResponse.videoDetails.videoId;
-    } catch (e) {}
-    try {
-      var el = document.querySelector('[video-id], [videoid], ytd-watch-flexy, ytm-player-microformat-renderer');
-      if (el) {
-        var id = el.getAttribute('video-id') || el.getAttribute('videoid');
-        if (id) return id;
+      var host = location.hostname || '';
+      if (/youtu\.be$/.test(host)) {
+        var id = (location.pathname || '').replace(/^\//,'').split('/')[0];
+        if (id && id.length >= 11) return id.substring(0, 11);
       }
     } catch (e) {}
     try {
-      if (window.ytplayer && ytplayer.config && ytplayer.config.args)
-        return ytplayer.config.args.video_id || ytplayer.config.args.videoId;
-    } catch (e) {}
-    try {
-      var html = document.documentElement.innerHTML || '';
-      var mm = html.match(/"videoId":"([a-zA-Z0-9_-]{11})"/);
-      if (mm) return mm[1];
-    } catch (e) {}
-    try {
-      var c = document.querySelector('link[rel="canonical"]');
-      if (c && c.href) {
-        var u = new URL(c.href);
-        var cv = u.searchParams.get('v');
-        if (cv) return cv;
-        var sm = u.pathname.match(/\/shorts\/([a-zA-Z0-9_-]+)/);
-        if (sm) return sm[1];
+      var player = document.querySelector('video');
+      if (player) {
+        var el = document.querySelector('[video-id], [videoid], ytd-watch-flexy, ytm-player-microformat-renderer');
+        if (el) {
+          var attr = el.getAttribute('video-id') || el.getAttribute('videoid');
+          if (attr && attr.length >= 11) return attr.substring(0, 11);
+        }
       }
     } catch (e) {}
     return null;
@@ -239,7 +264,7 @@ private const val EXTRACT_VIDEO_JS = """
   if (id) return 'https://www.youtube.com/watch?v=' + id;
   try {
     if (/tiktok\.com/.test(location.host) && /\/video\//.test(location.pathname))
-      return location.href.split('?')[0];
+      return location.origin + location.pathname;
   } catch (e) {}
   return location.href;
 })();
@@ -247,38 +272,34 @@ private const val EXTRACT_VIDEO_JS = """
 
 private const val PLAYER_HOOK_JS = """
 (function(){
-  function youtubeId() {
+  function isYoutubeHost() {
+    var host = (location.hostname || '').toLowerCase();
+    return /(^|\.)youtube\.com$|(^|\.)youtube-nocookie\.com$|(^|\.)youtu\.be$/.test(host);
+  }
+  function youtubeIdFromLocation() {
+    if (!isYoutubeHost()) return null;
     try {
       var v = new URLSearchParams(location.search).get('v');
-      if (v && v.length >= 11) return v;
+      if (v && v.length >= 11) return v.substring(0, 11);
     } catch (e) {}
     var path = location.pathname || '';
     var m = path.match(/\/(shorts|embed|live|v)\/([a-zA-Z0-9_-]{6,})/);
     if (m) return m[2];
     try {
-      if (window.ytInitialPlayerResponse && ytInitialPlayerResponse.videoDetails && ytInitialPlayerResponse.videoDetails.videoId)
-        return ytInitialPlayerResponse.videoDetails.videoId;
-    } catch (e) {}
-    try {
-      var el = document.querySelector('[video-id], [videoid], ytd-watch-flexy');
-      if (el) {
-        var id = el.getAttribute('video-id') || el.getAttribute('videoid');
-        if (id) return id;
+      var host = location.hostname || '';
+      if (/youtu\.be$/.test(host)) {
+        var id = path.replace(/^\//,'').split('/')[0];
+        if (id && id.length >= 11) return id.substring(0, 11);
       }
-    } catch (e) {}
-    try {
-      var html = document.documentElement.innerHTML || '';
-      var mm = html.match(/"videoId":"([a-zA-Z0-9_-]{11})"/);
-      if (mm) return mm[1];
     } catch (e) {}
     return null;
   }
   function currentUrl() {
-    var id = youtubeId();
+    var id = youtubeIdFromLocation();
     if (id) return 'https://www.youtube.com/watch?v=' + id;
     try {
       if (/tiktok\.com/.test(location.host) && /\/video\//.test(location.pathname))
-        return location.href.split('?')[0];
+        return location.origin + location.pathname;
     } catch (e) {}
     return location.href;
   }

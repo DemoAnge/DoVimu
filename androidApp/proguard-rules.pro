@@ -27,6 +27,12 @@
 }
 
 -keep class org.jaudiotagger.** { *; }
+-keep class kotlinx.serialization.** { *; }
+-keep class io.ktor.** { *; }
+-keep class okhttp3.** { *; }
+-keep class okio.** { *; }
+-keep class coil3.** { *; }
+
 -dontwarn org.jaudiotagger.**
 -dontwarn kotlinx.serialization.**
 -dontwarn okhttp3.**

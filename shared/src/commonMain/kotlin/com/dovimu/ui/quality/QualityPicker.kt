@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
@@ -159,7 +160,7 @@ private fun DownloadFlowContent(state: UiState, viewModel: DoVimuViewModel) {
                         fontSize = 13.sp,
                     )
                 }
-                items(media.entries, key = { it.mediaId + (it.url ?: it.title) }) { entry ->
+                itemsIndexed(media.entries, key = { index, entry -> "${entry.mediaId}-$index" }) { _, entry ->
                     PlaylistChoiceRow(entry) { viewModel.inspectEntry(entry.url) }
                 }
             } else {

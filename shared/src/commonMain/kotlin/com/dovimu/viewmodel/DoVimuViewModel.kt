@@ -11,10 +11,17 @@ import com.dovimu.data.QualityKind
 import com.dovimu.data.QualityOption
 import com.dovimu.data.SearchResult
 import com.dovimu.data.createHttpClient
+import com.dovimu.data.canonicalizeMediaUrl
 import com.dovimu.data.extractUrl
+import com.dovimu.data.isDownloadablePage
 import com.dovimu.data.isPlaylistUrl
+import com.dovimu.data.isStaleBrowserUpdate
 import com.dovimu.data.looksLikeUrl
+import com.dovimu.data.preferredDownloadUrl
 import com.dovimu.data.resolveAddress
+import com.dovimu.data.sameMediaIdentity
+import com.dovimu.data.sameMediaSite
+import com.dovimu.data.videoIdentity
 import com.dovimu.download.DownloadCoordinator
 import com.dovimu.platform.PlatformServices
 import com.dovimu.platform.WebNavAction
@@ -59,6 +66,9 @@ data class UiState(
     val choosingKind: Boolean = true,
     val extractId: Long = 0,
     val braveInstalled: Boolean = false,
+    val requestedUrl: String = "",
+    val inspectedUrl: String = "",
+    val waitingForNavigation: Boolean = false,
 )
 
 class DoVimuViewModel(
@@ -93,27 +103,93 @@ class DoVimuViewModel(
                 _state.update { it.copy(jobs = jobs) }
             }
         }
+        viewModelScope.launch {
+            platform.observeIncomingDownloads().collect { url ->
+                runCatching {
+                    navigateTo(url)
+                    inspect(url)
+                }.onFailure { error ->
+                    _state.update {
+                        it.copy(inspecting = false, error = error.toUserMessage())
+                    }
+                }
+            }
+        }
     }
 
     fun selectTab(tab: MainTab) = _state.update { it.copy(tab = tab, error = null) }
 
-    fun onUrlChange(value: String) = _state.update { it.copy(url = value, error = null) }
-
-    fun pasteUrl(raw: String) {
-        val url = extractUrl(raw)
-        _state.update { it.copy(url = url, tab = MainTab.Home, error = null) }
-        navigateTo(url)
+    /** Updates a typed URL and drops stale inspect data when the site or video changes. */
+    fun onUrlChange(value: String) {
+        val previous = _state.value.url
+        val next = if (looksLikeUrl(value)) canonicalizeMediaUrl(extractUrl(value)) else value
+        val changed = looksLikeUrl(next) && looksLikeUrl(previous) &&
+            (!sameMediaSite(previous, next) || (videoIdentity(previous) != null && !sameMediaIdentity(previous, next)))
+        if (changed) {
+            inspectJob?.cancel()
+        }
+        _state.update {
+            it.copy(
+                url = value,
+                error = null,
+                requestedUrl = if (looksLikeUrl(next)) next else it.requestedUrl,
+                waitingForNavigation = if (changed) true else it.waitingForNavigation,
+                media = if (changed) null else it.media,
+                inspectedUrl = if (changed) "" else it.inspectedUrl,
+                inspecting = if (changed) false else it.inspecting,
+            )
+        }
     }
 
-    fun onBrowserInput(value: String) = _state.update { it.copy(browserInput = value) }
+    /** Loads a pasted link and uses it as the download target. */
+    fun pasteUrl(raw: String) {
+        navigateTo(extractUrl(raw))
+    }
+
+    /** Pins a typed or pasted address and loads it when it is a specific video URL. */
+    fun onBrowserInput(value: String) {
+        val extracted = extractUrl(value)
+        val next = if (looksLikeUrl(extracted)) canonicalizeMediaUrl(extracted) else ""
+        val previous = _state.value.requestedUrl.ifBlank { _state.value.url }
+        val identityChanged = next.isNotBlank() && videoIdentity(next) != null && !sameMediaIdentity(previous, next)
+        if (identityChanged) {
+            navigateTo(next)
+            return
+        }
+        val siteChanged = next.isNotBlank() && looksLikeUrl(previous) && !sameMediaSite(previous, next)
+        if (siteChanged) {
+            inspectJob?.cancel()
+        }
+        _state.update {
+            it.copy(
+                browserInput = value,
+                error = null,
+                url = if (next.isNotBlank()) next else it.url,
+                requestedUrl = if (next.isNotBlank()) next else it.requestedUrl,
+                waitingForNavigation = if (next.isNotBlank()) true else it.waitingForNavigation,
+                browserCurrentUrl = if (next.isNotBlank()) next else it.browserCurrentUrl,
+                media = if (siteChanged) null else it.media,
+                inspectedUrl = if (siteChanged) "" else it.inspectedUrl,
+                inspecting = if (siteChanged) false else it.inspecting,
+            )
+        }
+    }
 
     fun submitAddress() {
         val typed = _state.value.browserInput.ifBlank { _state.value.browserCurrentUrl }
         navigateTo(typed)
     }
 
+    /** Loads [raw] in the WebView and pins it so inspect/download send this URL. */
     fun navigateTo(raw: String) {
-        val url = resolveAddress(raw)
+        val resolved = resolveAddress(raw)
+        val url = if (looksLikeUrl(resolved)) canonicalizeMediaUrl(resolved) else resolved
+        val previous = _state.value.requestedUrl.ifBlank { _state.value.url }
+        val changed = looksLikeUrl(previous) && looksLikeUrl(url) &&
+            (!sameMediaSite(previous, url) || (videoIdentity(previous) != null && !sameMediaIdentity(previous, url)))
+        if (changed) {
+            inspectJob?.cancel()
+        }
         _state.update {
             it.copy(
                 tab = MainTab.Home,
@@ -124,6 +200,11 @@ class DoVimuViewModel(
                 loadId = it.loadId + 1,
                 error = null,
                 url = url,
+                requestedUrl = url,
+                waitingForNavigation = true,
+                media = if (changed) null else it.media,
+                inspectedUrl = if (changed) "" else it.inspectedUrl,
+                inspecting = if (changed) false else it.inspecting,
             )
         }
     }
@@ -135,24 +216,65 @@ class DoVimuViewModel(
     fun browserBack() {
         val state = _state.value
         if (!state.browserHome && state.canGoBack) {
-            _state.update { it.copy(webNav = WebNavAction.Back) }
+            _state.update {
+                it.copy(
+                    webNav = WebNavAction.Back,
+                    waitingForNavigation = false,
+                )
+            }
             return
         }
         if (!state.browserHome) goBrowserHome()
     }
 
-    fun browserForward() = _state.update { it.copy(webNav = WebNavAction.Forward) }
+    fun browserForward() = _state.update {
+        it.copy(webNav = WebNavAction.Forward, waitingForNavigation = false)
+    }
 
     fun reloadPage() = _state.update { it.copy(webNav = WebNavAction.Reload) }
 
     fun onWebNavHandled() = _state.update { it.copy(webNav = null) }
 
+    /** Follows the WebView URL, and ignores leftovers from the previous site. */
     fun onBrowserUrlChange(url: String, updateInput: Boolean = true) {
+        val clean = canonicalizeMediaUrl(url).ifBlank { url }
+        val current = _state.value
+        val requested = current.requestedUrl.ifBlank { current.url }
+        if (isStaleBrowserUpdate(requested, clean, current.waitingForNavigation)) return
+        if (current.qualitySheetOpen && current.inspectedUrl.isNotBlank() &&
+            looksLikeUrl(clean) && videoIdentity(current.inspectedUrl) != null &&
+            !sameMediaSite(current.inspectedUrl, clean)
+        ) {
+            return
+        }
+        if (clean == current.browserCurrentUrl && clean == current.url && !current.waitingForNavigation) return
+
+        val previous = current.url.ifBlank { current.browserCurrentUrl }
+        val identityChanged = videoIdentity(previous) != null && videoIdentity(clean) != null &&
+            !sameMediaIdentity(previous, clean)
+        val siteChanged = looksLikeUrl(previous) && looksLikeUrl(clean) && !sameMediaSite(previous, clean)
+        if ((identityChanged || siteChanged) && !current.qualitySheetOpen) {
+            inspectJob?.cancel()
+        }
+
+        val landed = sameMediaIdentity(requested, clean) ||
+            (videoIdentity(requested) == null && sameMediaSite(requested, clean))
+        val stillWaiting = current.waitingForNavigation && !landed
+        val shownUrl = when {
+            stillWaiting && looksLikeUrl(requested) && !sameMediaSite(requested, clean) -> requested
+            else -> clean
+        }
+
         _state.update {
             it.copy(
-                browserCurrentUrl = url,
-                browserInput = if (updateInput) url else it.browserInput,
-                url = url,
+                browserCurrentUrl = shownUrl,
+                browserInput = if (updateInput) shownUrl else it.browserInput,
+                url = if (stillWaiting) it.url else clean,
+                requestedUrl = if (stillWaiting) requested else clean,
+                waitingForNavigation = stillWaiting,
+                media = if ((identityChanged || siteChanged) && !it.qualitySheetOpen) null else it.media,
+                inspectedUrl = if ((identityChanged || siteChanged) && !it.qualitySheetOpen) "" else it.inspectedUrl,
+                inspecting = if ((identityChanged || siteChanged) && !it.qualitySheetOpen) false else it.inspecting,
             )
         }
     }
@@ -165,22 +287,51 @@ class DoVimuViewModel(
 
     fun onCanGoForward(value: Boolean) = _state.update { it.copy(canGoForward = value) }
 
+    /** Inspects the pinned or current link. Does not extract JS from a stale page. */
     fun downloadCurrentPage() {
+        val state = _state.value
+        val target = currentDownloadUrl()
+        if (!looksLikeUrl(target) && (state.browserHome || state.loadId == 0L)) {
+            _state.update {
+                it.copy(error = "Abre un video o pega un enlace para descargar.")
+            }
+            return
+        }
+        val hasConcreteMedia = looksLikeUrl(target) &&
+            (isDownloadablePage(target) || videoIdentity(target) != null)
         _state.update {
             it.copy(
-                extractId = it.extractId + 1,
+                extractId = if (hasConcreteMedia) it.extractId else it.extractId + 1,
                 qualitySheetOpen = true,
                 inspecting = true,
                 media = null,
                 choosingKind = true,
                 error = null,
+                url = if (looksLikeUrl(target)) target else it.url,
             )
+        }
+        if (hasConcreteMedia) {
+            inspect(target)
         }
     }
 
+    /** Inspects a JS-extracted URL only when it matches the pinned site. */
     fun onExtractedUrl(url: String) {
-        val target = url.ifBlank { _state.value.browserCurrentUrl }
-        if (target.isBlank()) {
+        val current = _state.value
+        val target = canonicalizeMediaUrl(url.ifBlank { current.browserCurrentUrl })
+        val requested = current.requestedUrl.ifBlank { current.url }
+        if (isStaleBrowserUpdate(requested, target, current.waitingForNavigation)) return
+        if (looksLikeUrl(requested) && videoIdentity(requested) != null &&
+            looksLikeUrl(target) && !sameMediaSite(requested, target)
+        ) {
+            return
+        }
+        if (current.inspectedUrl.isNotBlank() && videoIdentity(current.inspectedUrl) != null &&
+            looksLikeUrl(target) && !sameMediaSite(current.inspectedUrl, target)
+        ) {
+            return
+        }
+        if (!looksLikeUrl(target)) {
             _state.update {
                 it.copy(
                     inspecting = false,
@@ -258,9 +409,10 @@ class DoVimuViewModel(
         }
     }
 
+    /** Sends the current target URL to POST /media/inspect. */
     fun inspect(fromUrl: String? = null) {
-        val raw = fromUrl ?: _state.value.url
-        val url = extractUrl(raw)
+        val raw = fromUrl ?: currentDownloadUrl()
+        val url = canonicalizeMediaUrl(raw)
         if (!looksLikeUrl(url)) {
             _state.update { it.copy(error = "Pega un enlace http o https válido.") }
             return
@@ -270,9 +422,10 @@ class DoVimuViewModel(
             _state.update {
                 it.copy(
                     url = url,
+                    requestedUrl = if (it.waitingForNavigation && it.requestedUrl.isNotBlank()) it.requestedUrl else url,
+                    inspectedUrl = url,
                     inspecting = true,
                     error = null,
-                    tab = MainTab.Home,
                     media = null,
                     qualitySheetOpen = true,
                     choosingKind = true,
@@ -280,10 +433,19 @@ class DoVimuViewModel(
             }
             try {
                 val result = api.inspect(url, playlist = isPlaylistUrl(url))
+                val resultUrl = canonicalizeMediaUrl(result.webpageUrl)
+                val keepUrl = if (looksLikeUrl(resultUrl) &&
+                    (sameMediaSite(url, resultUrl) || sameMediaIdentity(url, resultUrl))
+                ) {
+                    resultUrl
+                } else {
+                    url
+                }
                 _state.update {
                     it.copy(
                         inspecting = false,
                         media = result,
+                        inspectedUrl = keepUrl,
                         choosingKind = true,
                         ffmpeg = result.ffmpegAvailable || it.ffmpeg,
                     )
@@ -312,15 +474,14 @@ class DoVimuViewModel(
         it.copy(qualityKind = kind, choosingKind = false)
     }
 
+    /** Starts a download with the inspected URL, not a leftover webpage_url. */
     fun download(quality: QualityOption) {
         val media = _state.value.media
         if (media == null) {
             _state.update { it.copy(error = "Todavía no hay un video para descargar.") }
             return
         }
-        val url = media.webpageUrl
-            .ifBlank { extractUrl(_state.value.url) }
-            .ifBlank { extractUrl(_state.value.browserCurrentUrl) }
+        val url = downloadUrlFor(media)
         if (!looksLikeUrl(url)) {
             _state.update { it.copy(error = "No hay un enlace válido para descargar.") }
             return
@@ -397,6 +558,34 @@ class DoVimuViewModel(
     }
 
     fun dismissError() = _state.update { it.copy(error = null) }
+
+    /** URL the user asked to download, ignoring a stale WebView page. */
+    private fun currentDownloadUrl(): String {
+        val state = _state.value
+        return preferredDownloadUrl(
+            requestedUrl = state.requestedUrl,
+            browserCurrentUrl = state.browserCurrentUrl,
+            inspectedUrl = state.inspectedUrl,
+            typedUrl = state.url.ifBlank { state.browserInput },
+            waitingForNavigation = state.waitingForNavigation,
+        )
+    }
+
+    /** URL sent to POST /media/download; keeps the inspected link if the page URL changed site. */
+    private fun downloadUrlFor(media: InspectResponse): String {
+        val state = _state.value
+        val inspected = canonicalizeMediaUrl(state.inspectedUrl)
+        if (looksLikeUrl(inspected)) return inspected
+        val preferred = currentDownloadUrl()
+        if (looksLikeUrl(preferred)) return preferred
+        val page = canonicalizeMediaUrl(media.webpageUrl)
+        if (looksLikeUrl(page) && (preferred.isBlank() || sameMediaSite(preferred, page))) {
+            return page
+        }
+        return canonicalizeMediaUrl(
+            state.url.ifBlank { state.browserCurrentUrl }.ifBlank { page },
+        )
+    }
 
     override fun onCleared() {
         client.close()

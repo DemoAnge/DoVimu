@@ -147,10 +147,23 @@ fun DoVimuApp(state: UiState, viewModel: DoVimuViewModel) {
         },
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
-            when (state.tab) {
-                MainTab.Home -> BrowserScreen(state, viewModel)
-                MainTab.Search -> SearchScreen(state, viewModel)
-                MainTab.Downloads -> DownloadsScreen(state, viewModel)
+            BrowserScreen(
+                state = state,
+                viewModel = viewModel,
+                active = state.tab == MainTab.Home,
+            )
+            if (state.tab != MainTab.Home) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(DoVimuColors.Bg),
+                ) {
+                    when (state.tab) {
+                        MainTab.Home -> Unit
+                        MainTab.Search -> SearchScreen(state, viewModel)
+                        MainTab.Downloads -> DownloadsScreen(state, viewModel)
+                    }
+                }
             }
             if (state.error != null && !state.qualitySheetOpen) {
                 ErrorBanner(

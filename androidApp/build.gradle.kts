@@ -71,3 +71,7 @@ android {
         compose = true
     }
 }
+
+base {
+    archivesName.set("DoVimu")
+}

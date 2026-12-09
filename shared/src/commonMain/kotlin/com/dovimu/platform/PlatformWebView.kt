@@ -19,5 +19,6 @@ expect fun PlatformWebView(
     canGoBack: Boolean,
     extractId: Long,
     onExtractedUrl: (String) -> Unit,
+    active: Boolean = true,
     modifier: Modifier = Modifier,
 )

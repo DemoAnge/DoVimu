@@ -2,6 +2,7 @@ package com.dovimu.platform
 
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.HttpClientEngine
+import kotlinx.coroutines.flow.Flow
 
 const val DEFAULT_API_URL = "http://10.0.2.2:8000"
 
@@ -42,6 +43,7 @@ interface PlatformServices {
     fun openFile(uri: String, mime: String?): String?
     fun hasBrave(): Boolean
     fun openInBrave(url: String): Boolean
+    fun observeIncomingDownloads(): Flow<String>
     fun notifyDownload(
         jobId: String,
         title: String,

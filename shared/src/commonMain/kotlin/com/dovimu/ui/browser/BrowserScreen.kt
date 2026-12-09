@@ -60,7 +60,7 @@ import com.dovimu.viewmodel.DoVimuViewModel
 import com.dovimu.viewmodel.UiState
 
 @Composable
-fun BrowserScreen(state: UiState, viewModel: DoVimuViewModel) {
+fun BrowserScreen(state: UiState, viewModel: DoVimuViewModel, active: Boolean = true) {
     val focus = LocalFocusManager.current
     var editing by remember { mutableStateOf(false) }
     val addressValue = if (editing) state.browserInput else state.browserCurrentUrl.ifBlank { state.browserInput }
@@ -140,6 +140,7 @@ fun BrowserScreen(state: UiState, viewModel: DoVimuViewModel) {
                         canGoBack = state.canGoBack && !showStart,
                         extractId = state.extractId,
                         onExtractedUrl = viewModel::onExtractedUrl,
+                        active = active,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
@@ -148,7 +149,7 @@ fun BrowserScreen(state: UiState, viewModel: DoVimuViewModel) {
                 }
             }
         }
-        if (!showStart && !state.qualitySheetOpen) {
+        if (active && !state.qualitySheetOpen) {
             FloatingActionButton(
                 onClick = viewModel::downloadCurrentPage,
                 modifier = Modifier
@@ -197,10 +198,11 @@ private fun BrowserToolbar(state: UiState, viewModel: DoVimuViewModel, onNavigat
         IconButton(onClick = viewModel::reloadPage, enabled = !state.browserHome) {
             Icon(Icons.Default.Refresh, contentDescription = "Recargar", tint = DoVimuColors.Text)
         }
-        if (state.braveInstalled) {
-            IconButton(onClick = viewModel::openInBrave) {
-                Icon(Icons.Default.OpenInBrowser, contentDescription = "Abrir en Brave", tint = DoVimuColors.Orange)
-            }
+        IconButton(onClick = viewModel::openInBrave) {
+            Icon(Icons.Default.OpenInBrowser, contentDescription = "Abrir en Brave", tint = DoVimuColors.Orange)
+        }
+        IconButton(onClick = viewModel::downloadCurrentPage) {
+            Icon(Icons.Default.Download, contentDescription = "Descargar", tint = DoVimuColors.Orange)
         }
         Spacer(Modifier.weight(1f))
     }

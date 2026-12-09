@@ -1,10 +1,18 @@
 package com.dovimu.platform
 
+import android.app.PendingIntent
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.os.Build
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.net.Uri
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.core.content.ContextCompat
+import androidx.core.graphics.createBitmap
+import com.dovimu.shared.R
 import io.ktor.client.engine.okhttp.OkHttp
+import kotlinx.coroutines.flow.Flow
 
 private val BRAVE_PACKAGES = listOf(
     "com.brave.browser",
@@ -72,12 +80,37 @@ actual fun createPlatformServices(): PlatformServices {
             runCatching { context.packageManager.getLaunchIntentForPackage(pkg) != null }.getOrDefault(false)
         }
 
+        override fun observeIncomingDownloads(): Flow<String> = IncomingDownloads.urls
+
         override fun openInBrave(url: String): Boolean {
-            val parsed = Uri.parse(url.ifBlank { "https://m.youtube.com" })
+            val parsed = runCatching {
+                val raw = url.trim().ifBlank { "https://m.youtube.com" }
+                val withScheme = if (raw.startsWith("http://") || raw.startsWith("https://")) raw else "https://$raw"
+                Uri.parse(withScheme)
+            }.getOrElse { Uri.parse("https://m.youtube.com") }
+            if (parsed.scheme != "http" && parsed.scheme != "https") {
+                return false
+            }
+            val downloadIcon = runCatching { vectorBitmap(context, R.drawable.ic_stat_download) }
+                .getOrElse { createBitmap(48, 48) }
+            val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+                if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
+            val downloadIntent = PendingIntent.getBroadcast(
+                context,
+                1001,
+                Intent(context, BraveDownloadReceiver::class.java).setAction(IncomingDownloads.ACTION),
+                piFlags,
+            )
             for (pkg in BRAVE_PACKAGES) {
                 if (runCatching { context.packageManager.getLaunchIntentForPackage(pkg) }.getOrNull() == null) continue
                 val opened = runCatching {
-                    val tabs = CustomTabsIntent.Builder().setShowTitle(true).build()
+                    val tabs = CustomTabsIntent.Builder()
+                        .setShowTitle(true)
+                        .setUrlBarHidingEnabled(false)
+                        .setShareState(CustomTabsIntent.SHARE_STATE_ON)
+                        .setActionButton(downloadIcon, "Descargar", downloadIntent, true)
+                        .addMenuItem("Descargar video", downloadIntent)
+                        .build()
                     tabs.intent.`package` = pkg
                     tabs.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     tabs.launchUrl(context, parsed)
@@ -116,4 +149,16 @@ actual fun createPlatformServices(): PlatformServices {
             }
         }
     }
+}
+
+private fun vectorBitmap(context: android.content.Context, drawableId: Int): Bitmap {
+    val drawable = ContextCompat.getDrawable(context, drawableId)
+        ?: return createBitmap(48, 48)
+    val width = drawable.intrinsicWidth.coerceAtLeast(48)
+    val height = drawable.intrinsicHeight.coerceAtLeast(48)
+    val bitmap = createBitmap(width, height)
+    val canvas = Canvas(bitmap)
+    drawable.setBounds(0, 0, canvas.width, canvas.height)
+    drawable.draw(canvas)
+    return bitmap
 }
